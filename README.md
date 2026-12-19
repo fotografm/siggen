@@ -23,7 +23,11 @@ script it over XML-RPC.
 > ⚠ **There is no authentication.** Anyone who can reach ports 80/443/8080 can key the
 > transmitter. Keep it on a trusted LAN.
 
-![The siggen control page, idle, in NBFM ±5 kHz on 446.00625 MHz](docs/screenshot.png)
+![The siggen control page in dark mode, idle, in NBFM ±5 kHz on 446.00625 MHz](docs/screenshot-dark.png)
+
+The page follows the browser's light/dark setting. Light mode:
+
+![The siggen control page in light mode, idle, in NBFM ±5 kHz on 446.00625 MHz](docs/screenshot.png)
 
 ## Files
 
