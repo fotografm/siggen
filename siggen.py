@@ -24,7 +24,10 @@ from gnuradio import soapy
 # ---------------------------------------------------------------- settings
 HACKRF_SERIAL = os.environ.get("SIGGEN_SERIAL", "000000000000000066a062dc252c639f")
 AUDIO_RATE = 40_000
-INTERP = 50                       # 40 kHz * 50 = 2.0 Msps (gr-soapy wants whole MHz)
+INTERP = 200                      # 40 kHz * 200 = 8.0 Msps (gr-soapy wants whole MHz).
+                                  # Latency: SoapyHackRF and libhackrf buffers are fixed in BYTES,
+                                  # so 4x the rate = 1/4 of the delay (65 -> 16 ms per buffer)
+TX_BUFFERS = 4                    # SoapyHackRF TX buffers (default 15 = ~1 s at 2 Msps)
 TX_RATE = AUDIO_RATE * INTERP
 LO_OFFSET = 200_000               # HackRF tuned this far ABOVE the wanted frequency
 FREQ_MIN, FREQ_MAX = 1_000_000, 6_000_000_000
@@ -68,25 +71,41 @@ def power_split(rel_db):
 
 # ---------------------------------------------------------------- mic FIFO
 class MicFifo:
-    """Elastic buffer between the browser (any clock) and GNU Radio."""
-    MAX = AUDIO_RATE // 2          # keep at most 0.5 s
+    """Elastic buffer between the browser (any clock) and GNU Radio.
+    Held near TARGET: the browser's sound card and the HackRF crystal never run at exactly
+    the same rate, and a plain cap let the delay creep up to the cap and stay there. Over
+    TARGET + SLACK one sample in DROP_EVERY is left out (0.5 % fast: inaudible) until back
+    at TARGET; a backlog over MAX (a stalled browser tab) is cut at once."""
+    TARGET = AUDIO_RATE * 60 // 1000       # 60 ms
+    SLACK = AUDIO_RATE * 40 // 1000        # start catching up at 100 ms
+    MAX = AUDIO_RATE * 300 // 1000         # 300 ms
+    DROP_EVERY = 200
 
     def __init__(self):
         self.lock = threading.Lock()
         self.buf = np.zeros(0, dtype=np.float32)
         self.last_rx = 0.0
+        self.catchup = False
 
     def push(self, samples):
         with self.lock:
             self.buf = np.concatenate((self.buf, samples))
             if len(self.buf) > self.MAX:
-                self.buf = self.buf[-self.MAX:]
+                self.buf = self.buf[-self.TARGET:]
             self.last_rx = time.monotonic()
 
     def pull(self, n):
         with self.lock:
-            out = self.buf[:n]
+            have = len(self.buf)
+            if have > self.TARGET + self.SLACK:
+                self.catchup = True
+            elif have <= self.TARGET:
+                self.catchup = False
+            k = min(n // self.DROP_EVERY + 1, max(0, have - self.TARGET)) if self.catchup else 0
+            out = self.buf[:n + k]
             self.buf = self.buf[len(out):]
+        if k and len(out) > n:
+            out = np.delete(out, np.linspace(0, len(out) - 1, len(out) - n).astype(int))
         if len(out) < n:
             out = np.concatenate((out, np.zeros(n - len(out), dtype=np.float32)))
         return out
@@ -94,6 +113,7 @@ class MicFifo:
     def clear(self):
         with self.lock:
             self.buf = np.zeros(0, dtype=np.float32)
+            self.catchup = False
 
 
 class MicSource(gr.sync_block):
@@ -181,7 +201,7 @@ class Transmitter(gr.top_block):
         self.level = blocks.multiply_const_cc(1.0)
         if sink is None:
             sink = soapy.sink(f"driver=hackrf,serial={HACKRF_SERIAL}", "fc32", 1,
-                              "", "", [""], [""])
+                              "", f"buffers={TX_BUFFERS}", [""], [""])
             sink.set_sample_rate(0, TX_RATE)
             sink.set_bandwidth(0, 1_750_000)
         self.sink = sink

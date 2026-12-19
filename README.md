@@ -181,8 +181,9 @@ out with a note. To hear the tone or your voice, pick NBFM, USB or LSB.
  constant ──────────────────────────────────────────────────────────────── CARRIER ─────────┘
 ```
 
-- Audio runs at **40 kHz**, is interpolated ×50 to **2.0 Msps**, and the HackRF baseband filter
-  is 1.75 MHz.
+- Audio runs at **40 kHz**, is interpolated ×200 to **8.0 Msps**, and the HackRF baseband filter
+  is 1.75 MHz. The high rate is for latency (see "Mic latency" below), not for bandwidth.
+- The SoapyHackRF TX stream is opened with **`buffers=4`** (its default is 15).
 - **All modulators run all the time**; per-mode gains of 0 or 1 pick one. That way a mode change
   while transmitting is instant and glitch-free.
 - **PTT starts and stops the flowgraph.** When idle the HackRF isn't transmitting at all, so
@@ -284,10 +285,10 @@ on a PMR receiver.
 
 - The page runs an **AudioWorklet** that resamples the browser's rate (usually 48 kHz) to 40 kHz
   by linear interpolation. It sends 800-sample chunks (20 ms) of Int16 over a WebSocket (`wss://…/mic`).
-- The server puts them in an **elastic FIFO** (max 0.5 s; the oldest audio is dropped if it
-  fills). A small Python `gr.sync_block` reads it, outputting silence when empty. The browser's
-  clock and the HackRF's never match exactly, so a FIFO that can underrun and overrun gracefully
-  is needed.
+- The server puts them in an **elastic FIFO held near 60 ms**. A small Python `gr.sync_block`
+  reads it, outputting silence when empty. The browser's clock and the HackRF's never match
+  exactly. When the FIFO goes over 100 ms, one sample in 200 is left out (0.5 % fast, inaudible)
+  until it is back at 60 ms. A backlog over 300 ms (a stalled browser tab) is cut to 60 ms at once.
 - Audio blocks use `set_max_output_buffer(2048)` to keep the latency from mic to RF low.
 - Linear-interpolation resampling has no anti-alias filter. That's fine for speech: the HPF/LPF
   chain removes anything out of band.
@@ -314,7 +315,22 @@ in osmosdr they are `IF` and `RF`. A wrong name is **silently ignored**. The fir
 gain back from the device (`get_gain`) and show it.
 
 **gr-soapy accepts only whole-MHz HackRF sample rates.** 2.4 Msps was refused, and the service
-crash-looped. Use 2.0 Msps (40 kHz audio × 50).
+crash-looped. 8.0 Msps (40 kHz audio × 200) is used now; 2.0 Msps (× 50) also works.
+
+**Mic latency: the buffers behind the mic, not the network.** The first build had 1–1.5 s from
+mic to RF, while the test tone sounded instant. That is because the tone starts with the
+flowgraph at PTT, with empty buffers in front of it. Mic audio arrives later and queues behind
+whatever is already buffered. The causes, in size order:
+- **SoapyHackRF's TX ring:** 15 buffers of 256 KiB by default. At 2 Msps that is about 1 s.
+  Fix: stream argument `buffers=4`.
+- **libhackrf's transfers:** 4 × 256 KiB, fixed. At 2 Msps that is about 0.26 s.
+- Both are fixed in **bytes**, so a higher sample rate shortens them in time: at 8 Msps each
+  buffer is 16 ms instead of 65 ms.
+- **The mic FIFO:** with a plain "keep at most 0.5 s" cap, a browser clock slightly faster than
+  the HackRF slowly filled it to the cap, and it stayed there. The delay crept up over minutes.
+  Now it is held near 60 ms (see above).
+
+Together, mic to RF is now about 0.15–0.2 s.
 
 **Don't use `fft_filter_fff` with small output buffers.** Its block size needs more items than
 a 2048-item max output buffer allows. The flowgraph then **silently stalls** at 0 % CPU: no
