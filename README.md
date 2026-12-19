@@ -25,6 +25,13 @@ script it over XML-RPC.
 
 ![The siggen control page in dark mode, idle, in NBFM ±5 kHz on 446.00625 MHz](docs/screenshot-dark.png)
 
+**Note the "Ref. corr." field (11.2 ppm here).** A HackRF's internal crystal reference is not
+exact, so its output is off frequency until you correct it. This unit transmitted **5 kHz low at
+446.18 MHz**, which is **+11.2 ppm**. Entering that figure brings the output to within about
+±0.5 Hz of the set frequency across the range; the page shows the equivalent correction in Hz
+(+4995 Hz at 446 MHz). Measure your own HackRF against a trusted receiver and enter its ppm. See
+[Reference correction (ppm)](#reference-correction-ppm).
+
 ## Files
 
 | File | Purpose |
