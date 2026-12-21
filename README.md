@@ -51,7 +51,7 @@ It doesn't need Proxmox or a container.
 | **Debian 13 (trixie)**, x86-64, in an unprivileged Proxmox LXC | **Tested**: this is what the author runs |
 | Debian 13, bare-metal PC or laptop | Should work, the same packages. Not tested |
 | Debian 12, Ubuntu 24.04 or newer, Linux Mint 22 or newer | Should work: all ship GNU Radio 3.10 with gr-soapy and the packages `install.sh` uses. Not tested |
-| Raspberry Pi 4/5 with 64-bit Raspberry Pi OS (Debian-based) | Probably works: it needs about 18 % of one x86 core while transmitting. Not tested |
+| Raspberry Pi 4/5 with 64-bit Raspberry Pi OS (Debian-based) | Probably works, but not tested. At 2 Msps it used about 18 % of one x86 core; the 8 Msps used now for low latency needs more and hasn't been re-measured. If a Pi struggles, use 2 Msps (`INTERP = 50`) and accept more delay |
 | Other Linux (Fedora, Arch …) | The program should run, but `install.sh` uses `apt`. Install GNU Radio 3.10, SoapySDR + its HackRF module, aiohttp and numpy yourself |
 | Windows, macOS | **Not tested and not supported.** The author runs a Windows-free environment |
 
@@ -175,14 +175,14 @@ out with a note. To hear the tone or your voice, pick NBFM, USB or LSB.
  tone 800 Hz ───────────────────────────────────────┐
                                                     + ─ limit ─ 2.9 kHz LPF ─┬─ NBFM ±2.5 ─┐
  mic ─ FIFO ─ 300 Hz HPF ─┬─ pre-emph ─ drive ─ clip ┘                        └─ NBFM ±5 ───┤
-                          │                                                                 ├─ mode select ─ ×50 interp ─ −200 kHz shift ─ level ─ HackRF
+                          │                                                                 ├─ mode select ─ ×200 interp ─ −200 kHz shift ─ level ─ HackRF
                           └─ drive ─ clip ─ + tone ─ limit ─ 2.9 kHz LPF ──┬─ USB ──────────┤
                                                                            └─ LSB ──────────┤
  constant ──────────────────────────────────────────────────────────────── CARRIER ─────────┘
 ```
 
 - Audio runs at **40 kHz**, is interpolated ×200 to **8.0 Msps**, and the HackRF baseband filter
-  is 1.75 MHz. The high rate is for latency (see "Mic latency" below), not for bandwidth.
+  is 1.75 MHz. The high rate is for **latency**, not for bandwidth: see [Mic latency](#mic-latency-from-15-s-to-02-s).
 - The SoapyHackRF TX stream is opened with **`buffers=4`** (its default is 15).
 - **All modulators run all the time**; per-mode gains of 0 or 1 pick one. That way a mode change
   while transmitting is instant and glitch-free.
@@ -281,6 +281,59 @@ On air the result compares well with commercial PMR446 radios at +12 to +18 dB d
 (12.5 kHz channels) use **NBFM ±2.5 kHz**: ±5 kHz sounds louder but over-deviates and distorts
 on a PMR receiver.
 
+### Mic latency: from 1.5 s to 0.2 s
+
+The first working build had **1–1.5 s of delay from mic to RF**, far too much for talking
+over a receiver. Oddly, the 800 Hz tone sounded instant. That was the clue:
+
+- **The tone starts with the flowgraph** when you press PTT, so it goes out through empty
+  buffers.
+- **Mic audio arrives later** and queues behind whatever is already in the transmit buffers. So
+  it gets the full buffer delay.
+
+The network wasn't the problem: a 20 ms WebSocket chunk on a LAN takes a few milliseconds.
+
+**Where the delay was, largest first:**
+
+| Buffer | Before | Fix | After |
+|---|---|---|---|
+| **SoapyHackRF TX ring** | 15 × 256 KiB = **~1 s** at 2 Msps | open the stream with `buffers=4` (`TX_BUFFERS` in `siggen.py`) | 4 × 16 ms = **~65 ms** at 8 Msps |
+| **libhackrf USB transfers** | 4 × 256 KiB = **~0.26 s** at 2 Msps (fixed in the library) | run at **8 Msps** instead of 2 Msps | 4 × 16 ms = **~65 ms** |
+| **Mic FIFO** in `siggen.py` | capped at 0.5 s, and **crept up to the cap** | held near **60 ms** (below) | **~60 ms** |
+| Browser chunking + GNU Radio blocks | 20 ms chunks; 2048-item block buffers | (unchanged) | a few tens of ms |
+
+**Total now: about 0.15–0.2 s** mic to RF, about what a VoIP call has.
+
+**Why a higher sample rate cuts the delay.** Both HackRF buffer stages are a fixed number of
+**bytes**, not a fixed time. One 256 KiB buffer is 131 072 complex samples: 65 ms at 2 Msps,
+but only 16 ms at 8 Msps. Running 4× faster makes each buffer 4× shorter in time. The
+transmitted signal is the same: the extra rate is just a finer interpolation of the same 40 kHz
+audio (`INTERP = 200`). The cost is more CPU and USB traffic: 8 Msps × 2 bytes = 16 MB/s,
+well within USB 2. gr-soapy only accepts whole-MHz HackRF rates, so the choices are 2, 4, 8 …
+Msps.
+
+**Why the FIFO crept.** The browser's audio clock and the HackRF's sample clock are two
+different crystals and never match exactly. A browser running 0.01 % fast adds 4 ms of backlog
+per 40 s. With a plain "keep at most 0.5 s" cap, the FIFO slowly filled to the cap and stayed
+there, so the delay grew over the first minutes of a transmission. Now `MicFifo`:
+
+- aims for a **60 ms** backlog: enough cushion that network jitter never empties it;
+- above **100 ms**, leaves out **one sample in 200** until it is back at 60 ms. That plays the
+  audio 0.5 % fast, which is inaudible, and takes about 8 s to bring 100 ms back down to 60 ms;
+- above **300 ms** (for example a browser tab that stalled and then sent a burst), drops the
+  backlog to 60 ms at once;
+- outputs silence if it runs empty, so a late chunk gives a short gap, never a stall.
+
+**Trade-offs and tuning.** All of these are constants at the top of `siggen.py`:
+
+- `TX_BUFFERS`: fewer buffers means less delay but less cushion against a busy CPU. A starved
+  HackRF sends gaps, logged as `U` underruns. 4 works on the author's server; go up if you see
+  underruns, down to 2–3 only on a quiet, fast machine.
+- `INTERP`: 200 for 8 Msps (low delay), or 50 for 2 Msps (about 4× less CPU, but about 4× more
+  HackRF buffer delay).
+- `MicFifo.TARGET` / `SLACK` / `MAX`: a smaller target means less delay but more dropouts on a
+  jittery network, such as Wi-Fi.
+
 ### Getting the mic audio there
 
 - The page runs an **AudioWorklet** that resamples the browser's rate (usually 48 kHz) to 40 kHz
@@ -317,20 +370,9 @@ gain back from the device (`get_gain`) and show it.
 **gr-soapy accepts only whole-MHz HackRF sample rates.** 2.4 Msps was refused, and the service
 crash-looped. 8.0 Msps (40 kHz audio × 200) is used now; 2.0 Msps (× 50) also works.
 
-**Mic latency: the buffers behind the mic, not the network.** The first build had 1–1.5 s from
-mic to RF, while the test tone sounded instant. That is because the tone starts with the
-flowgraph at PTT, with empty buffers in front of it. Mic audio arrives later and queues behind
-whatever is already buffered. The causes, in size order:
-- **SoapyHackRF's TX ring:** 15 buffers of 256 KiB by default. At 2 Msps that is about 1 s.
-  Fix: stream argument `buffers=4`.
-- **libhackrf's transfers:** 4 × 256 KiB, fixed. At 2 Msps that is about 0.26 s.
-- Both are fixed in **bytes**, so a higher sample rate shortens them in time: at 8 Msps each
-  buffer is 16 ms instead of 65 ms.
-- **The mic FIFO:** with a plain "keep at most 0.5 s" cap, a browser clock slightly faster than
-  the HackRF slowly filled it to the cap, and it stayed there. The delay crept up over minutes.
-  Now it is held near 60 ms (see above).
-
-Together, mic to RF is now about 0.15–0.2 s.
+**Mic latency comes from the buffers behind the mic, not the network.** The first build had
+1–1.5 s of delay on the mic while the tone sounded instant. See
+[Mic latency](#mic-latency-from-15-s-to-02-s) for the cause and the fix.
 
 **Don't use `fft_filter_fff` with small output buffers.** Its block size needs more items than
 a 2048-item max output buffer allows. The flowgraph then **silently stalls** at 0 % CPU: no
